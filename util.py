@@ -6,7 +6,6 @@ import torch.nn as nn
 from torch.nn import init
 import torch.nn.functional as F
 from torch.autograd import Variable
-from torch_geometric.data import Data
 
 import matplotlib.pyplot as plt
 
@@ -73,7 +72,7 @@ class MeanAggregator(nn.Module):
 
         if self.gcn:
             # 邻居节点 + 本节点
-            samp_neighs = [samp_neigh + set([nodes[i]]) for i, samp_neigh in enumerate(samp_neighs)]
+            samp_neighs = [samp_neigh | {int(nodes[i])} for i, samp_neigh in enumerate(samp_neighs)]
         unique_nodes_list = list(set.union(*samp_neighs))
 
         # 建一个字典，存节点到节点编码的映射
@@ -97,7 +96,7 @@ class MeanAggregator(nn.Module):
         num_neigh = mask.sum(1, keepdim=True)
 
         # 利用广播机制，求行平均
-        mask = mask.div(num_neigh)
+        mask = mask.div(num_neigh.clamp_min(1))
 
         # self.features 是将节点 id 转换为 节点特征的函数
         if self.cuda:
@@ -118,7 +117,7 @@ class Encoder(nn.Module):
 
     def __init__(self, features, feature_dim, embed_dim,
                  adj_lists, aggregator, num_sample=10,
-                 gcn=False, cuda=False):
+                 gcn=False, cuda=False, dropout=0.0):
         """初始化
 
         :param features: 特征矩阵
@@ -137,6 +136,7 @@ class Encoder(nn.Module):
         self.adj_lists = adj_lists
         self.aggregator = aggregator
         self.num_sample = num_sample
+        self.dropout = nn.Dropout(dropout)
 
         self.gcn = gcn
         self.embed_dim = embed_dim
@@ -153,6 +153,8 @@ class Encoder(nn.Module):
         :param nodes: list of nodes
         """
         # 邻居特征
+        if len(nodes) == 0:  # 上一层的节点都没有邻居
+            return self.weight.new_zeros((self.embed_dim, 0))
         neigh_feats = self.aggregator.forward(nodes, [self.adj_lists[int(node)] for node in nodes], self.num_sample)
         # 表格特征
         if not self.gcn:
@@ -166,6 +168,7 @@ class Encoder(nn.Module):
             # 只有邻居特征
             combined = neigh_feats
         # 全连接层加一个 ReLU 激活函数
+        combined = self.dropout(combined)
         combined = F.relu(self.weight.mm(combined.t()))
         return combined
 
@@ -189,17 +192,21 @@ class SupervisedGraphSage(nn.Module):
 
     def loss(self, nodes, labels):
         scores = self.forward(nodes)
-        return self.xent(scores, labels.squeeze())
+        return self.xent(scores, labels.reshape(-1))
 
 
 def net(features, num_feats, adj_lists, label_cnt, use_cuda):
     agg1 = MeanAggregator(features, cuda=use_cuda)
-    enc1 = Encoder(features, num_feats, 128, adj_lists, agg1, gcn=True, cuda=use_cuda)
-    agg2 = MeanAggregator(lambda nodes: enc1(nodes).t(), cuda=use_cuda)
-    enc2 = Encoder(lambda nodes: enc1(nodes).t(), enc1.embed_dim, 128, adj_lists, agg2,
-                   gcn=True, cuda=use_cuda)
-    enc1.num_samples = 5
-    enc2.num_samples = 5
+    enc1 = Encoder(features, num_feats, 128, adj_lists, agg1,
+                   num_sample=5, cuda=use_cuda, dropout=0.5)
+    def first_layer(nodes):
+        return enc1(nodes).t()
+
+    agg2 = MeanAggregator(first_layer, cuda=use_cuda)
+    enc2 = Encoder(first_layer, enc1.embed_dim, 128, adj_lists, agg2,
+                   num_sample=5, cuda=use_cuda, dropout=0.5)
+    # 函数闭包不会自动注册参数。显式注册第一层，使优化器和 eval() 覆盖两层。
+    enc2.base_model = enc1
 
     return SupervisedGraphSage(label_cnt, enc2)
 
@@ -249,6 +256,7 @@ def load_cora(edge_path, feat_path):
 
 
 def create_pyg_cora_data(edge_list, feat_dict, label_dict):
+    from torch_geometric.data import Data
     """把 cora 数据集存成 PyG data"""
     edge_index = torch.tensor(edge_list, dtype=torch.long)
 
