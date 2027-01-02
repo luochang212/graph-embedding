@@ -49,7 +49,7 @@ class MeanAggregator(nn.Module):
         super(MeanAggregator, self).__init__()
 
         self.features = features
-        self.cuda = cuda
+        self.use_cuda = cuda
         self.gcn = gcn
 
     def forward(self, nodes, to_neighs, num_sample=10):
@@ -89,7 +89,7 @@ class MeanAggregator(nn.Module):
         
         # 一个稀疏矩阵，行表示节点，列表示邻居，节点与邻居之间有边的时候，对应矩阵元素值为 1
         mask[row_indices, column_indices] = 1
-        if self.cuda:
+        if self.use_cuda:
             mask = mask.cuda()
 
         # 沿着 1 轴的方向（按行）求和，并保留维度
@@ -99,7 +99,7 @@ class MeanAggregator(nn.Module):
         mask = mask.div(num_neigh.clamp_min(1))
 
         # self.features 是将节点 id 转换为 节点特征的函数
-        if self.cuda:
+        if self.use_cuda:
             embed_matrix = self.features(torch.LongTensor(unique_nodes_list).cuda())
         else:
             embed_matrix = self.features(torch.LongTensor(unique_nodes_list))
@@ -140,8 +140,8 @@ class Encoder(nn.Module):
 
         self.gcn = gcn
         self.embed_dim = embed_dim
-        self.cuda = cuda
-        self.aggregator.cuda = cuda
+        self.use_cuda = cuda
+        self.aggregator.use_cuda = cuda
         self.weight = nn.Parameter(
             torch.FloatTensor(embed_dim, self.feat_dim if self.gcn else 2 * self.feat_dim))
         init.xavier_uniform_(self.weight)  # 对权重做初始化
@@ -158,7 +158,7 @@ class Encoder(nn.Module):
         neigh_feats = self.aggregator.forward(nodes, [self.adj_lists[int(node)] for node in nodes], self.num_sample)
         # 表格特征
         if not self.gcn:
-            if self.cuda:
+            if self.use_cuda:
                 self_feats = self.features(torch.LongTensor(nodes).cuda())
             else:
                 self_feats = self.features(torch.LongTensor(nodes))
